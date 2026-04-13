@@ -1,74 +1,95 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js"
-import { createServer } from "node:http"
-import { z } from "zod"
+import { createServer } from "node:http";
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
 
 const server = new McpServer({
-  name: "test-mcp-server",
+  name: "volken-test-mcp-server",
   version: "0.1.0",
-})
+});
 
-server.tool("echo", "Echoes the input message back", { message: z.string() }, async ({ message }) => {
-  return {
-    content: [{ type: "text", text: message }],
-  }
-})
-
-server.tool(
-  "add",
-  "Adds two numbers together",
-  { a: z.number(), b: z.number() },
-  async ({ a, b }) => {
-    return {
-      content: [{ type: "text", text: String(a + b) }],
-    }
+server.registerTool(
+  "echo",
+  {
+    description: "Echoes the input message back",
+    inputSchema: { message: z.string() },
   },
-)
+  async ({ message }) => ({
+    content: [{ type: "text", text: message }],
+  }),
+);
 
-const PORT = parseInt(process.env.PORT || "8080", 10)
+server.registerTool(
+  "add",
+  {
+    description: "Adds two numbers together",
+    inputSchema: { a: z.number(), b: z.number() },
+  },
+  async ({ a, b }) => ({
+    content: [{ type: "text", text: String(a + b) }],
+  }),
+);
 
-const transports = {}
+const PORT = Number.parseInt(process.env.PORT || "8080", 10);
+
+async function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      if (!raw) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+  });
+}
 
 const httpServer = createServer(async (req, res) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`)
+  const url = new URL(req.url, `http://localhost:${PORT}`);
 
   if (url.pathname === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" })
-    res.end(JSON.stringify({ status: "ok" }))
-    return
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok" }));
+    return;
   }
 
-  if (url.pathname === "/sse" && req.method === "GET") {
-    const transport = new SSEServerTransport("/messages", res)
-    transports[transport.sessionId] = transport
-    await server.connect(transport)
-    return
-  }
+  if (url.pathname === "/mcp") {
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
 
-  if (url.pathname === "/messages" && req.method === "POST") {
-    const sessionId = url.searchParams.get("sessionId")
-    const transport = transports[sessionId]
+    res.on("close", () => {
+      transport.close();
+    });
 
-    if (!transport) {
-      res.writeHead(404)
-      res.end("Session not found")
-      return
+    try {
+      await server.connect(transport);
+      const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+      await transport.handleRequest(req, res, body);
+    } catch (error) {
+      console.error("MCP request failed", error);
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Internal server error" }));
+      }
     }
-    
-    let body = ""
-    req.on("data", (chunk) => {
-      body += chunk
-    })
-    req.on("end", async () => {
-      await transport.handlePostMessage(req, res, body)
-    })
-    return
+    return;
   }
 
-  res.writeHead(404)
-  res.end("Not found")
-})
+  res.writeHead(404);
+  res.end("Not found");
+});
 
 httpServer.listen(PORT, () => {
-  console.log(`Test MCP server listening on port ${PORT}`)
-})
+  console.log(`Volken test MCP server listening on port ${PORT}`);
+});
